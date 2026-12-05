@@ -1,13 +1,12 @@
-const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, screen, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const readline = require('node:readline');
-const { positionOverlay: applyOverlayBounds } = require('./overlay-geometry');
+const { RecorderOverlay } = require('./recorder-overlay');
 
 let dashboard, overlay, tray, worker;
-let overlayReady = false;
-let latestAgentState = { value: 'idle', message: 'Ready when you are' };
+let latestAgentState = { value: 'unavailable', message: 'Starting background worker…' };
 let workerRestartAttempts = 0;
 let workerRestartTimer;
 let nextRequest = 1;
@@ -15,53 +14,18 @@ const pending = new Map();
 const LOGIN_ARGS = ['--background'];
 
 function page(name) { return path.join(__dirname, '..', 'renderer', name); }
-function positionOverlay() {
-  if (!overlay || overlay.isDestroyed()) return;
-  applyOverlayBounds(overlay, screen.getPrimaryDisplay());
-}
-function syncOverlay() {
-  if (!overlayReady || !overlay || overlay.isDestroyed()) return;
-  positionOverlay();
-  if (latestAgentState.value === 'starting' || latestAgentState.value === 'listening') overlay.showInactive();
-  else overlay.hide();
-}
 function createWindows() {
+  const background = process.argv.includes('--background');
   dashboard = new BrowserWindow({
     width: 1180, height: 800, minWidth: 980, minHeight: 680, show: false,
-    backgroundColor: '#f5f7fb', titleBarStyle: 'hidden',
+    backgroundColor: '#f5f7fb', titleBarStyle: 'hidden', paintWhenInitiallyHidden: !background,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false }
   });
-  dashboard.loadFile(page('index.html'));
   dashboard.webContents.on('did-finish-load', () => dashboard.webContents.send('agent-event', { type: 'state', ...latestAgentState }));
   dashboard.on('close', e => { if (!app.isQuitting) { e.preventDefault(); dashboard.hide(); } });
-
-  overlay = new BrowserWindow({
-    width: 58, height: 58, frame: false, transparent: true, backgroundColor: '#00000000',
-    thickFrame: false, roundedCorners: false, resizable: false,
-    show: false, skipTaskbar: true, focusable: false, alwaysOnTop: true,
-    hasShadow: false, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true }
-  });
-  overlay.setAlwaysOnTop(true, 'screen-saver');
-  overlay.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  overlay.setBackgroundColor('#00000000');
-  overlay.setIgnoreMouseEvents(true);
-  overlay.setTitle('ALTWISP Recorder');
-  positionOverlay();
-  // A hidden transparent window may never emit ready-to-show during sign-in startup.
-  // The page load is the readiness signal; replay the latest worker state so an
-  // activation that happened during startup also starts the orb animation.
-  overlay.webContents.on('did-start-loading', () => { overlayReady = false; });
-  overlay.webContents.on('did-finish-load', () => {
-    overlayReady = true;
-    syncOverlay();
-    overlay.webContents.send('agent-event', { type: 'state', ...latestAgentState });
-  });
-  overlay.webContents.on('did-fail-load', (_, code, description, url, isMainFrame) => {
-    if (isMainFrame) console.error(`Recorder overlay failed to load (${code}): ${description} ${url}`);
-  });
-  overlay.on('closed', () => { overlayReady = false; overlay = null; });
-  if (!process.argv.includes('--background')) dashboard.once('ready-to-show', () => dashboard.show());
-  overlay.loadFile(page('overlay.html'));
+  if (!background) dashboard.once('ready-to-show', () => dashboard.show());
+  dashboard.loadFile(page('index.html')).catch(error => console.error('Dashboard failed to load:', error.message));
+  overlay = new RecorderOverlay();
 }
 
 function workerCommand(name, payload = {}) {
@@ -77,10 +41,14 @@ function workerCommand(name, payload = {}) {
   });
 }
 function broadcast(event) {
-  if (event.type === 'state') latestAgentState = { value: event.value, message: event.message || '' };
-  if (event.type !== 'volume' || dashboard?.isVisible()) dashboard?.webContents.send('agent-event', event);
-  if (event.type === 'state') syncOverlay();
-  if (overlayReady && (event.type === 'state' || (event.type === 'volume' && overlay?.isVisible()))) overlay?.webContents.send('agent-event', event);
+  if (event.type === 'state') {
+    latestAgentState = { value: event.value, message: event.message || '' };
+    tray?.setToolTip(`ALTWISP — ${latestAgentState.message || event.value}`);
+  }
+  overlay?.handle(event);
+  if (!dashboard?.isDestroyed() && (event.type !== 'volume' || dashboard?.isVisible())) {
+    dashboard?.webContents.send('agent-event', event);
+  }
 }
 function startWorker() {
   const sourcePython = [
@@ -102,16 +70,18 @@ function startWorker() {
     broadcast({ type: 'state', value: 'unavailable', message: 'Background worker unavailable' });
     broadcast({ type: 'error', title: 'Background worker unavailable', message: error.message });
   });
+  currentWorker.stdin.on('error', error => console.error('Worker command pipe failed:', error.code));
   readline.createInterface({ input: worker.stdout }).on('line', line => {
-    try {
-      if (worker !== currentWorker) return;
-      const msg = JSON.parse(line);
-      if (msg.replyTo) { const p = pending.get(msg.replyTo); if (!p) return; clearTimeout(p.timer); pending.delete(msg.replyTo); msg.ok ? p.resolve(msg.data) : p.reject(new Error(msg.error)); }
-      else broadcast(msg);
-    } catch { /* diagnostics remain on stderr */ }
+    if (worker !== currentWorker) return;
+    let msg;
+    try { msg = JSON.parse(line); }
+    catch { console.error('Worker emitted an invalid message'); return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.replyTo) { const p = pending.get(msg.replyTo); if (!p) return; clearTimeout(p.timer); pending.delete(msg.replyTo); msg.ok ? p.resolve(msg.data) : p.reject(new Error(msg.error)); }
+    else if (msg.type) broadcast(msg);
   });
   worker.stderr.on('data', data => console.error(String(data).trim()));
-  worker.on('exit', code => {
+  worker.on('close', code => {
     clearTimeout(stableTimer);
     if (worker !== currentWorker) return;
     worker = null;
@@ -132,10 +102,12 @@ function createTray() {
     ? path.join(process.resourcesPath, 'assets', 'tray.png')
     : path.join(__dirname, '..', 'assets', 'tray.png');
   tray = new Tray(nativeImage.createFromPath(iconPath).resize({width: 20, height: 20}));
-  tray.setToolTip('ALTWISP — Ready');
+  tray.setToolTip(`ALTWISP — ${latestAgentState.message}`);
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'Open dashboard', click: () => { dashboard.show(); dashboard.focus(); } },
-    { label: 'Start / stop dictation', click: () => workerCommand('toggle').catch(() => {}) },
+    { label: 'Start / stop dictation', click: () => workerCommand('toggle').catch(error => {
+      tray.displayBalloon({ title: 'ALTWISP could not toggle dictation', content: error.message });
+    }) },
     { type: 'separator' }, { label: 'Quit ALTWISP', click: () => { app.isQuitting = true; app.quit(); } }
   ]));
   tray.on('click', () => { dashboard.show(); dashboard.focus(); });
@@ -145,9 +117,6 @@ function createTray() {
 if (!app.requestSingleInstanceLock()) app.quit();
 else app.whenReady().then(() => {
   createWindows();
-  screen.on('display-metrics-changed', positionOverlay);
-  screen.on('display-added', positionOverlay);
-  screen.on('display-removed', positionOverlay);
   startWorker();
   createTray();
 });
@@ -156,6 +125,8 @@ let shutdownStarted = false;
 let shutdownFinished = false;
 app.on('before-quit', event => {
   app.isQuitting = true;
+  overlay?.close();
+  overlay = null;
   if (workerRestartTimer) clearTimeout(workerRestartTimer);
   if (!worker || shutdownFinished) return;
   event.preventDefault();
@@ -163,7 +134,7 @@ app.on('before-quit', event => {
   shutdownStarted = true;
   const exitingWorker = worker;
   const deadline = setTimeout(() => { shutdownFinished = true; exitingWorker.kill(); app.quit(); }, 3000);
-  exitingWorker.once('exit', () => { clearTimeout(deadline); shutdownFinished = true; app.quit(); });
+  exitingWorker.once('close', () => { clearTimeout(deadline); shutdownFinished = true; app.quit(); });
   try { exitingWorker.stdin.end(JSON.stringify({name:'quit'})+'\n'); }
   catch { exitingWorker.kill(); }
 });

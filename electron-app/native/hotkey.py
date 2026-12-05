@@ -17,6 +17,7 @@ class CtrlWindowsChord:
         self.callback = callback
         self.pressed = set()
         self.armed = False
+        self.blocked = False
 
     def handle(self, event):
         modifier = _modifier(getattr(event, "name", ""))
@@ -24,20 +25,24 @@ class CtrlWindowsChord:
         if not modifier:
             if event_type == "down":
                 self.armed = False
+                self.blocked = bool(self.pressed)
             return
 
         identity = (modifier, getattr(event, "scan_code", None))
         if event_type == "down":
             self.pressed.add(identity)
-            if {item[0] for item in self.pressed} == {"ctrl", "windows"}:
+            if not self.blocked and {item[0] for item in self.pressed} == {"ctrl", "windows"}:
                 self.armed = True
             return
 
         if event_type == "up":
             self.pressed.discard(identity)
-            if self.armed and not self.pressed:
+            if not self.pressed:
+                fire = self.armed
                 self.armed = False
-                self.callback()
+                self.blocked = False
+                if fire:
+                    self.callback()
 
 
 class WindowsHotkeyConnection:

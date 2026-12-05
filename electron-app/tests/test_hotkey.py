@@ -45,6 +45,15 @@ class ChordTests(unittest.TestCase):
                   event("ctrl", "up", 29))
         self.assertEqual(self.calls, 0)
 
+    def test_modifier_repeat_cannot_rearm_cancelled_chord(self):
+        self.send(event("ctrl", "down", 29), event("windows", "down", 91),
+                  event("d", "down", 32), event("windows", "down", 91),
+                  event("windows", "up", 91), event("ctrl", "up", 29))
+        self.assertEqual(self.calls, 0)
+        self.send(event("ctrl", "down", 29), event("windows", "down", 91),
+                  event("ctrl", "up", 29), event("windows", "up", 91))
+        self.assertEqual(self.calls, 1)
+
 
 class FakeKeyboard:
     def __init__(self):

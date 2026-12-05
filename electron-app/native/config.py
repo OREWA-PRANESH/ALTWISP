@@ -64,6 +64,8 @@ class SettingsStore:
             return Settings()
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return Settings()
             allowed = {field.name for field in fields(Settings)}
             return validate_settings(Settings(**{k: v for k, v in data.items() if k in allowed}))
         except (OSError, ValueError, TypeError):

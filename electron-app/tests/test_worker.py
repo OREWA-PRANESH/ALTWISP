@@ -151,7 +151,46 @@ class WorkerTests(unittest.TestCase):
     def test_invalid_saved_settings_fall_back_to_valid_defaults(self):
         self.settings.path.write_text('{"input_device": true}', encoding='utf-8')
         self.assertEqual(self.settings.load(), Settings())
+        for content in ('null', '[]', '42'):
+            self.settings.path.write_text(content, encoding='utf-8')
+            self.assertEqual(self.settings.load(), Settings())
         with self.assertRaises(ValueError): validate_settings(replace(Settings(), local_model='bad'))
+
+    def test_quick_stop_during_failed_microphone_open_has_no_late_listening(self):
+        opening, resume = threading.Event(), threading.Event()
+        def open_microphone(_):
+            opening.set()
+            if not resume.wait(2):
+                raise AssertionError('Fixture never released the microphone')
+            raise RuntimeError('Device unplugged')
+        self.agent.audio.start_recording.side_effect = open_microphone
+        self.assertTrue(self.agent.start())
+        try:
+            self.assertTrue(opening.wait(2))
+            self.assertTrue(self.agent.stop())
+            self.assertFalse(self.agent.start())
+        finally:
+            resume.set()
+        self.agent.worker.submit(lambda: None).result(timeout=2)
+        events = [call.kwargs for call in self.agent.emit.call_args_list]
+        self.assertEqual([event['value'] for event in events if event['type']=='state'],
+                         ['starting', 'processing', 'idle'])
+        self.assertEqual([event['title'] for event in events if event['type']=='error'],
+                         ['Microphone unavailable'])
+        self.agent.audio.stop_recording.assert_not_called()
+
+    def test_history_failure_keeps_completed_transcript(self):
+        path = Path(self.temp.name) / 'audio.wav'
+        path.write_bytes(b'fixture')
+        self.agent.audio.stop_recording.return_value = (str(path), 2)
+        self.agent.audio.peak_rms = 100
+        with patch.object(self.agent.transcriber, 'transcribe', return_value='Synthetic transcript'), \
+             patch.object(self.agent.processor, 'process_text', return_value='Synthetic transcript'), \
+             patch.object(self.storage, 'add_history', side_effect=OSError):
+            self.agent._finish()
+        self.assertTrue(any(call.kwargs.get('type')=='result' for call in self.agent.emit.call_args_list))
+        self.assertIsNone(self.agent.pending)
+        self.assertFalse(path.exists())
 
     def test_cloud_polish_uses_supported_model_without_reasoning_in_transcript(self):
         processor = TextProcessor(self.storage)

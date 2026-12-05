@@ -19,45 +19,52 @@ class AudioManager:
         self.stream = None
         self.on_volume_change = None
         self.on_max_duration = None
-        self.started_at = None
+        self.sample_count = 0
         self._max_duration_notified = False
         self._last_volume_emit = 0.0
         self.peak_rms = 0.0
         self._lock = threading.Lock()
+        self._stream_lock = threading.Lock()
 
-    def start_recording(self):
-        with self._lock:
-            if self.recording:
-                return True
-            self.audio_data = []
-            self._max_duration_notified = False
-            self._last_volume_emit = 0.0
-            self.peak_rms = 0.0
-            try:
-                self.stream = sd.InputStream(device=self.input_device, samplerate=self.sample_rate, channels=1, dtype="int16", blocksize=320, callback=self._audio_callback)
-                self.recording = True
-                self.started_at = time.monotonic()
-                stream = self.stream
-            except Exception:
-                self.recording = False
-                self._close_stream()
-                raise
-        try:
-            stream.start()
-            return True
-        except Exception:
+    def start_recording(self, cancelled=None):
+        with self._stream_lock:
             with self._lock:
-                self.recording = False
-                self.started_at = None
-                self.stream = None
+                if cancelled and cancelled.is_set():
+                    return False
+                if self.stream:
+                    return self.recording
+                self.audio_data = []
+                self.sample_count = 0
+                self._max_duration_notified = False
+                self._last_volume_emit = 0.0
+                self.peak_rms = 0.0
+                self.recording = True
+            stream = None
             try:
-                stream.close()
+                stream = sd.InputStream(device=self.input_device, samplerate=self.sample_rate, channels=1, dtype="int16", blocksize=320, callback=self._audio_callback)
+                with self._lock:
+                    opening = self.recording
+                if not opening:
+                    stream.close()
+                    return False
+                stream.start()
+                self.stream = stream
+                return True
             except Exception:
-                pass
-            raise
+                self.pause()
+                if stream:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                raise
+
+    def pause(self):
+        with self._lock:
+            self.recording = False
 
     def _audio_callback(self, indata, frames, callback_time, status):
-        del frames, callback_time
+        del callback_time
         if status:
             logging.warning("Audio status: %s", status)
         rms = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2)))
@@ -65,12 +72,13 @@ class AudioManager:
             if not self.recording:
                 return
             self.audio_data.append(indata.copy())
+            self.sample_count += frames
             self.peak_rms = max(self.peak_rms, rms)
             now = time.monotonic()
             callback = self.on_volume_change if now - self._last_volume_emit >= 0.05 else None
             if callback:
                 self._last_volume_emit = now
-            reached_max = bool(self.started_at and now - self.started_at >= self.max_seconds and not self._max_duration_notified)
+            reached_max = self.sample_count >= self.sample_rate * self.max_seconds and not self._max_duration_notified
             if reached_max:
                 self._max_duration_notified = True
                 self.recording = False
@@ -88,18 +96,13 @@ class AudioManager:
                 stream.close()
 
     def stop_recording(self):
-        with self._lock:
-            self.recording = False
-            duration = time.monotonic() - self.started_at if self.started_at else 0
-            self.started_at = None
-            stream, self.stream = self.stream, None
-            chunks = self.audio_data
-            self.audio_data = []
-        if stream:
-            try:
-                stream.stop()
-            finally:
-                stream.close()
+        with self._stream_lock:
+            with self._lock:
+                self.recording = False
+                duration = self.sample_count / self.sample_rate
+                chunks, self.audio_data = self.audio_data, []
+                self.sample_count = 0
+            self._close_stream()
         if not chunks:
             return None, duration
         audio = np.concatenate(chunks, axis=0)
@@ -122,13 +125,9 @@ class AudioManager:
             raise
 
     def close(self):
-        with self._lock:
-            self.recording = False
-            stream, self.stream = self.stream, None
-            self.started_at = None
-            self.audio_data = []
-        if stream:
-            try:
-                stream.stop()
-            finally:
-                stream.close()
+        self.pause()
+        with self._stream_lock:
+            with self._lock:
+                self.audio_data = []
+                self.sample_count = 0
+            self._close_stream()

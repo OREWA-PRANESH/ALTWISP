@@ -105,6 +105,11 @@ app.whenReady().then(async () => {
     assert.equal(await run(`document.querySelector('[name="polish_enabled"]').disabled`), true);
     win.webContents.send('agent-event', { type: 'state', value: 'processing' }); await settle();
     assert.equal(await run(`document.querySelector('#settingsForm button').disabled`), true);
+    await page('home');
+    win.webContents.send('agent-event', { type: 'result', text: 'Snapshot may lag live state', pasted: false });
+    await settle();
+    await page('settings');
+    assert.equal(await run(`document.querySelector('#settingsForm button').disabled`), true);
     win.webContents.send('agent-event', { type: 'state', value: 'idle' }); await settle();
     assert.equal(await run(`document.querySelector('#settingsForm button').disabled`), false);
     await page('settings'); failSave = true;

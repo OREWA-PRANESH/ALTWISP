@@ -35,3 +35,13 @@ models/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Video composition working files
+brag-output/composition/.hyperframes/
+brag-output/composition/.thumbnails/
+brag-output/composition/renders/
+brag-output/composition/snapshots/
+brag-output/composition/assets/music/
+brag-output/composition/assets/sfx/
+brag-output/composition/AGENTS.md
+brag-output/composition/CLAUDE.md

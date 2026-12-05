@@ -1,4 +1,5 @@
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -49,6 +50,27 @@ class AudioManagerTests(unittest.TestCase):
             self.assertGreaterEqual(audio.peak_rms, 500)
             self.assertTrue(Path(path).exists())
             Path(path).unlink()
+
+    def test_stop_during_device_construction_keeps_stream_from_starting(self):
+        audio = AudioManager()
+        class InterruptedStream(FakeStream):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                audio.pause()
+            def start(self):
+                self.fail_start = True
+                raise AssertionError('Cancelled stream started')
+
+        with patch("audio_manager.sd.InputStream", side_effect=InterruptedStream):
+            self.assertFalse(audio.start_recording())
+        self.assertEqual(audio.stop_recording(), (None, 0))
+
+    def test_cancelled_start_leaves_microphone_closed(self):
+        cancel = threading.Event()
+        cancel.set()
+        with patch("audio_manager.sd.InputStream") as create:
+            self.assertFalse(AudioManager().start_recording(cancel))
+            create.assert_not_called()
 
 
 if __name__ == "__main__":

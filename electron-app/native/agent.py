@@ -39,6 +39,8 @@ logging.basicConfig(stream=sys.stderr,level=logging.WARNING)
 class Agent:
     def __init__(self):
         self.lock=threading.RLock(); self.settings_store=SettingsStore(); self.settings=self.settings_store.load(); self.storage=Storage(); self.audio=AudioManager(max_seconds=self.settings.max_recording_seconds,input_device=self.settings.input_device); self.typer=Typer(); self.state='idle'; self.target=None; self.pending=None; self.closed=False; self.worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='dictation'); self.configure(); self.audio.on_volume_change=self.volume; self.audio.on_max_duration=self.stop
+        self.capture_cancelled=threading.Event()
+        self.start_failed=False
     def emit(self,**message):
         with self.lock: sys.stdout.write(json.dumps(message,ensure_ascii=True)+'\n'); sys.stdout.flush()
     def configure(self):
@@ -55,12 +57,12 @@ class Agent:
         with self.lock:
             if self.closed:return
             self.state=value
-        self.emit(type='state',value=value,message=message)
+            self.emit(type='state',value=value,message=message)
     def toggle(self):
         with self.lock:
-            state=self.state
-        if state in {'starting','listening'}: self.stop()
-        elif state=='idle': self.start()
+            if self.state in {'starting','listening'}:return self.stop()
+            if self.state=='idle':return self.start()
+            return False
     def start(self):
         with self.lock:
             if self.closed or self.state!='idle':return False
@@ -71,24 +73,46 @@ class Agent:
                 try:os.remove(self.pending[0])
                 except OSError:pass
                 self.pending=None
-            self.state='starting'
-        self.emit(type='state',value='starting',message='Opening microphone…'); self.worker.submit(self._start); return True
+            self.start_failed=False
+            self.capture_cancelled.clear()
+            self.set_state('starting','Opening microphone…')
+            self.worker.submit(self._start)
+            return True
     def _start(self):
+        with self.lock:
+            if self.closed or self.state!='starting':return
         try:
-            self.audio.start_recording()
+            self.audio.start_recording(self.capture_cancelled)
+        except Exception as exc:
+            with self.lock:
+                if self.closed:return
+                self.start_failed=True
+                self.emit(type='error',title='Microphone unavailable',message=describe_error(exc))
+                if self.state=='starting':self.set_state('idle','Microphone unavailable')
+            return
+        with self.lock:
             if self.state=='starting':self.set_state('listening','Listening')
-            else:self.audio.recording=False
-        except Exception as exc:self.audio.recording=False;self.set_state('idle','Microphone unavailable');self.emit(type='error',title='Microphone unavailable',message=describe_error(exc))
+            else:self.audio.pause()
     def stop(self):
         with self.lock:
             if self.closed or self.state not in {'starting','listening'}:return False
-            self.audio.recording=False; self.state='processing'
-        self.emit(type='state',value='processing',message='Transcribing…'); self.worker.submit(self._finish); return True
-    def _finish(self):
+            opening=self.state=='starting'
+            self.capture_cancelled.set()
+            self.audio.pause()
+            self.set_state('processing','Finishing microphone capture…' if opening else 'Transcribing…')
+            self.worker.submit(self._finish,opening)
+            return True
+    def _finish(self,opening=False):
         path=None
         try:
+            if opening and self.start_failed:
+                self.set_state('idle','Microphone unavailable')
+                return
             path,duration=self.audio.stop_recording()
             if not path:
+                if opening:
+                    self.set_state('idle','Recording stopped before audio arrived')
+                    return
                 self.set_state('idle','No microphone audio captured')
                 self.emit(type='error',title='Microphone is silent',message='No input samples were captured. Choose and test the microphone in Settings.')
                 return
@@ -99,10 +123,12 @@ class Agent:
             raw=self.transcriber.transcribe(path)
             if self.closed:return
             if not raw:self.set_state('idle','No speech recognized');return
+            if self.processor.polish_enabled:self.set_state('processing','Polishing text…')
             text=self.processor.process_text(raw) or raw
             if self.closed:return
-            if self.settings.save_history:self.storage.add_history(raw,text,duration)
+            self.save_transcript(raw,text,duration)
             paste_message=''
+            self.set_state('processing','Inserting text…')
             try:pasted=self.typer.inject_text(text,target_window=self.target)
             except Exception:
                 pasted=False;paste_message='Automatic paste failed. Your transcript is ready to copy from Home.'
@@ -114,10 +140,18 @@ class Agent:
             if path and (not self.pending or self.pending[0]!=path):
                 try:os.remove(path)
                 except OSError:pass
+    def save_transcript(self,raw,text,duration):
+        if not self.settings.save_history:return
+        try:self.storage.add_history(raw,text,duration)
+        except Exception as exc:
+            self.emit(type='error',title='Could not save history',message=describe_error(exc))
     def snapshot(self):
         return {'settings':asdict(self.settings),'stats':self.storage.stats(),'history':self.storage.recent_history(80),'dictionary':self.storage.list_entries('dictionary'),'snippets':self.storage.list_entries('snippets'),'pendingRecording':bool(self.pending),'state':self.state}
     def command(self,name,payload):
-        if name=='toggle':self.toggle();return {'state':self.state}
+        if name=='toggle':
+            if not self.toggle():
+                raise RuntimeError('Dictation could not start or stop. Check the current status in the dashboard.')
+            return {'state':self.state}
         if name=='snapshot':return self.snapshot()
         if name=='saveSettings':
             with self.lock:
@@ -147,8 +181,7 @@ class Agent:
         if name=='testMicrophone':
             with self.lock:
                 if self.state!='idle':raise RuntimeError('Stop dictation before testing the microphone')
-                self.state='testing'
-            self.emit(type='state',value='testing',message='Testing microphone…')
+                self.set_state('testing','Testing microphone…')
             try:
                 import numpy as np
                 import sounddevice as sd
@@ -164,9 +197,11 @@ class Agent:
             with self.lock:
                 if self.state!='idle':raise RuntimeError('Wait for the current recording to finish')
                 if not self.pending:raise RuntimeError('No recording is available to retry')
-                path,duration=self.pending;self.pending=None;self.state='processing'
-            self.emit(type='state',value='processing',message='Retrying…');self.worker.submit(self._retry,path,duration);return {'state':self.state}
-        return {'state':self.state}
+                path,duration=self.pending;self.pending=None
+                self.set_state('processing','Retrying…')
+                self.worker.submit(self._retry,path,duration)
+                return {'state':self.state}
+        raise ValueError('Unknown worker command')
     def _retry(self,path,duration):
         try:
             raw=self.transcriber.transcribe(path)
@@ -179,12 +214,13 @@ class Agent:
                 try:os.remove(path)
                 except OSError:pass
                 return
+            if self.processor.polish_enabled:self.set_state('processing','Polishing text…')
             text=self.processor.process_text(raw) or raw
             if self.closed:
                 try:os.remove(path)
                 except OSError:pass
                 return
-            if self.settings.save_history:self.storage.add_history(raw,text,duration)
+            self.save_transcript(raw,text,duration)
             self.emit(type='result',text=text,pasted=False);self.set_state('idle','Text ready in dashboard')
         except Exception as exc:
             if self.closed:
@@ -198,23 +234,27 @@ class Agent:
         with self.lock:
             if self.closed:return
             self.closed=True; self.state='closed'
-        self.audio.recording=False;self.audio.close();self.worker.shutdown(wait=False)
-        if self.pending:
-            try:os.remove(self.pending[0])
-            except OSError:pass
-            self.pending=None
+            self.capture_cancelled.set()
+        try:self.audio.close()
+        finally:
+            self.worker.shutdown(wait=False)
+            if self.pending:
+                try:os.remove(self.pending[0])
+                except OSError:pass
+                self.pending=None
 
 
 def main():
     agent=Agent()
     hotkey=WindowsHotkeyConnection(keyboard,agent.toggle)
-    try:
-        hotkey.start()
-        agent.emit(type='hotkey',value='ready',message='Ctrl + Windows connected')
-        agent.emit(type='state',value='idle',message='Ready when you are')
-    except Exception as exc:
-        agent.emit(type='hotkey',value='error',message=describe_error(exc))
-        agent.emit(type='state',value='idle',message='Hotkey unavailable; use the tray control')
+    with agent.lock:
+        try:
+            hotkey.start()
+            agent.emit(type='hotkey',value='ready',message='Ctrl + Windows connected')
+            agent.set_state('idle','Ready when you are')
+        except Exception as exc:
+            agent.emit(type='hotkey',value='error',message=describe_error(exc))
+            agent.set_state('idle','Hotkey unavailable; use the tray control')
     for line in sys.stdin:
         msg={}
         try:

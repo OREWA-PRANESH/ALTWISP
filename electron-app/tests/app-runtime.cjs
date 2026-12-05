@@ -35,6 +35,8 @@ app.whenReady().then(async () => {
   assert.ok(dashboard);
   const run = code => dashboard.webContents.executeJavaScript(code);
   const command = (name, payload = {}) => run(`window.altwisp.command(${JSON.stringify(name)},${JSON.stringify(payload)})`);
+  assert.equal(dashboard.isVisible(), false);
+  assert.equal(await run('document.hidden'), true);
   const snapshot = await command('snapshot');
   assert.equal(snapshot.state, 'idle');
   assert.equal(snapshot.stats.dictations, 0);
@@ -85,5 +87,31 @@ app.whenReady().then(async () => {
   target.destroy();
   console.log('PASS: real app startup, IPC, isolated storage, settings, dictionary/snippets, worker crash/restart, persisted settings and changed-target paste protection');
   console.log('APP_AUDIT', JSON.stringify({ output, processes: app.getAppMetrics().map(({ type, cpu, memory }) => ({ type, cpuPercent: cpu.percentCPUUsage, workingSetKB: memory.workingSetSize })) }));
+  if (process.argv.includes('--microphone')) {
+    const recorder = BrowserWindow.getAllWindows().find(win => win.getTitle() === 'ALTWISP Recorder');
+    assert.ok(recorder && !recorder.isVisible());
+    let shown;
+    recorder.once('show', () => { shown = performance.now(); });
+    const started = performance.now();
+    await command('toggle');
+    const waitUntil = Date.now() + 5000;
+    let current;
+    do {
+      current = await command('snapshot');
+      if (current.state === 'listening') break;
+      assert.equal(current.state, 'starting');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    } while (Date.now() < waitUntil);
+    assert.equal(current.state, 'listening', 'The real worker did not open the default microphone');
+    assert.equal(recorder.isVisible(), true);
+    assert.equal(recorder.isFocused(), false);
+    assert.ok(shown >= started, 'Native show event did not fire');
+    console.log('MICROPHONE_TIMING', JSON.stringify({
+      toggleToNativeShowMs: +(shown - started).toFixed(1),
+      toggleToListeningObservedMs: +(performance.now() - started).toFixed(1)
+    }));
+    console.log('PASS: real default microphone opened and showed the production recorder window');
+    // Quit from listening so this test never transcribes or uploads audio.
+  }
   app.isQuitting = true; app.quit();
 }).catch(error => { console.error(error); app.isQuitting = true; if(nativeWorker)nativeWorker.once('exit',()=>app.exit(1));app.quit();if(!nativeWorker)app.exit(1); });
